@@ -1,0 +1,91 @@
+name: GitHub Actions Pipeline (Node.js)
+
+# Deploys the Node.js Express app to the same EC2 server as the Jenkins pipeline.
+# Running both pipelines against the same infrastructure makes the comparison fair.
+
+on:
+  push:
+    branches: [main]
+    paths: [sample-apps/nodejs/**]
+  pull_request:
+    paths: [sample-apps/nodejs/**]
+
+env:
+  APP_DIR: sample-apps/nodejs
+  NODE_VERSION: "20"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci
+
+      - name: Run tests
+        working-directory: ${{ env.APP_DIR }}
+        run: npm test -- --coverage
+
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: ${{ env.APP_DIR }}/coverage/
+
+  sonarqube:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: SonarQube Scan
+        uses: SonarSource/sonarqube-scan-action@master
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+        with:
+          args: -Dsonar.projectKey=nodejs-express-app
+
+      - name: Quality Gate
+        uses: SonarSource/sonarqube-quality-gate-action@master
+        timeout-minutes: 5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: sonarqube
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to EC2
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.APP_SERVER_SSH_KEY }}
+          EC2_HOST: ${{ secrets.APP_SERVER_HOST }}
+        run: |
+          echo "$SSH_PRIVATE_KEY" > /tmp/key.pem
+          chmod 600 /tmp/key.pem
+          scp -i /tmp/key.pem -o StrictHostKeyChecking=no \
+            -r ${{ env.APP_DIR }}/* ec2-user@$EC2_HOST:/opt/apps/nodejs-app/
+          ssh -i /tmp/key.pem -o StrictHostKeyChecking=no ec2-user@$EC2_HOST \
+            "cd /opt/apps/nodejs-app && npm ci --production && pm2 restart nodejs-app"
+
+      - name: Notify Slack
+        if: always()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {"text": "${{ job.status == 'success' && 'Deployed' || 'Deploy failed' }}: nodejs-app @ ${{ github.sha }}"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}

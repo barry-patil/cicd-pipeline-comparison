@@ -1,0 +1,106 @@
+// Jenkins pipeline deploying the Python Flask app to AWS.
+// Runs on a self-hosted Jenkins controller on EC2.
+// Comparison counterpart: see .github/workflows/github-actions-pipeline.yml
+
+pipeline {
+    agent any
+
+    environment {
+        AWS_REGION      = 'ap-south-1'
+        APP_DIR         = 'sample-apps/python'
+        EC2_HOST        = credentials('app-server-host')
+        SSH_KEY         = credentials('app-server-ssh-key')
+        SONAR_TOKEN     = credentials('sonarqube-token')
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Install & Test') {
+            steps {
+                dir(APP_DIR) {
+                    sh '''
+                        python3 -m venv venv
+                        . venv/bin/activate
+                        pip install -r requirements.txt
+                        pip install pytest pytest-cov
+                        pytest tests/ --cov=app --cov-report=xml
+                    '''
+                }
+            }
+            post {
+                always {
+                    junit "${APP_DIR}/test-results/*.xml"
+                    cobertura coberturaReportFile: "${APP_DIR}/coverage.xml"
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            steps {
+                withSonarQubeEnv('sonarqube') {
+                    dir(APP_DIR) {
+                        sh '''
+                            sonar-scanner \
+                              -Dsonar.projectKey=python-flask-app \
+                              -Dsonar.sources=app \
+                              -Dsonar.python.coverage.reportPaths=coverage.xml
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Deploy to EC2') {
+            when {
+                branch 'main'
+            }
+            steps {
+                sh '''
+                    # Copy app files to server
+                    scp -i $SSH_KEY -o StrictHostKeyChecking=no \
+                      -r $APP_DIR/* ec2-user@$EC2_HOST:/opt/apps/python-app/
+
+                    # Restart the service
+                    ssh -i $SSH_KEY -o StrictHostKeyChecking=no ec2-user@$EC2_HOST \
+                      "sudo systemctl restart python-app && sudo systemctl status python-app"
+                '''
+            }
+        }
+    }
+
+    post {
+        failure {
+            slackSend(
+                channel: '#ci-alerts',
+                color: 'danger',
+                message: "Jenkins build failed: ${env.JOB_NAME} #${env.BUILD_NUMBER} (<${env.BUILD_URL}|Open>)"
+            )
+        }
+        success {
+            slackSend(
+                channel: '#ci-alerts',
+                color: 'good',
+                message: "Deployed: ${env.JOB_NAME} #${env.BUILD_NUMBER}"
+            )
+        }
+    }
+}
