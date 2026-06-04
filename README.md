@@ -66,3 +66,9 @@ terraform init && terraform apply
 | **Total** | **~4 min** | **~2.5 min** |
 
 GitHub Actions is faster mainly because of dependency caching (`actions/cache`) and faster agent startup. Jenkins agents took longer to spin up from the controller.
+
+---
+
+## Architecture
+
+The full architecture diagram is in [architecture.drawio](./architecture.drawio). Open it at [app.diagrams.net](https://app.diagrams.net) — File → Open from Device → select the file.
